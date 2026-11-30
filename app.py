@@ -14,7 +14,7 @@ entrada_tickers = st.sidebar.text_input('Tickers',value='IVV,ILF,SOXX')
 
 # Separar tickers ingresados
 tickers = []
-for ticker in entrada_tickers:
+for ticker in entrada_tickers.split(','):
     ticker = ticker.strip().upper()
     if ticker != "" and ticker not in tickers:
         tickers.append(ticker)
@@ -46,5 +46,23 @@ if datos.empty:
     st.warning('No hay fechas con precios disponibles')
     st.stop()
 
+precios = datos["Close"][tickers].dropna()
+if precios.empty:
+    st.warning('No hay fechas con precios disponibles')
+    st.stop()
 
-    
+# Calcular evolución de cartera modelo
+precios_relativos = precios / precios.iloc[0]
+valores_activos = precios_relativos  * pesos
+valor_portafolio = valores_activos.sum(axis=1)
+retorno_portafolio = (valor_portafolio/valor_portafolio.iloc[0] - 1) *100
+
+# Gráfico de precios
+st.subheader('Precios de Cierre')
+st.line_chart(precios)
+
+# Gráfico de retorno portafolio modelo
+st.subheader("Retorno acumulado del portafolio (%)")
+st.line_chart(retorno_portafolio)
+
+

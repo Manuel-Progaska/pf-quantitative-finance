@@ -22,7 +22,7 @@ vector_w = np.array(vector_w).reshape(-1,1)
 if len(tickers) > 0:
     df_prices = yf.download(tickers, start='2024-01-01', end='2026-09-30')['Close']
     df_prices = df_prices[tickers]
-    #st.dataframe(df_prices)
+    st.dataframe(df_prices)
 
 # calcular retornos diarios
 df_ret = df_prices.pct_change().dropna()
