@@ -45,3 +45,6 @@ datos = yf.download(tickers,start=fecha_inicio,end=fecha_fin, auto_adjust=False)
 if datos.empty:
     st.warning('No hay fechas con precios disponibles')
     st.stop()
+
+
+    
