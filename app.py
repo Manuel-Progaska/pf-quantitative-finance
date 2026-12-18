@@ -158,62 +158,61 @@ if not ratios.empty:
     })
     st.dataframe(composicion.round(2), hide_index=True)
 
+# 5. Elegir la cartera, la cantidad de caminos y los días a simular.
+st.subheader("VaR por simulación")
+opciones = {"Cartera ingresada": carteras[0]}
+if not ratios.empty:
+    opciones["Cartera óptima"] = carteras[indice_optima]
 
-# 5. Calcular el VaR sin volver a sortear las carteras de arriba.
-def simular_var():
-    st.subheader("VaR por simulación")
-    opciones = {"Cartera ingresada": carteras[0]}
-    if not ratios.empty:
-        opciones["Cartera óptima"] = carteras[indice_optima]
-
-    with st.form("var"):
-        cartera = st.radio("Cartera", opciones.keys(), horizontal=True)
-        izquierda, derecha = st.columns(2)
-        caminos = izquierda.number_input("Caminos aleatorios", 1, 1_000_000, 1_000_000)
-        dias = derecha.number_input(
-            "Shocks diarios por camino", 1, 252, 21,
-            help="Un shock por sesión. 21 sesiones equivalen aproximadamente a un mes.",
-        )
-        if not st.form_submit_button("Calcular VaR"):
-            return
-
-    if (precios <= 0).any().any():
-        st.warning("El VaR requiere precios de cierre positivos.")
-        return
-
-    # La media de los log-retornos ya incluye el ajuste de deriva del GBM.
-    log_retornos = np.log(precios).diff().dropna()
-    media = log_retornos.mean().to_numpy()
-    cov = log_retornos.cov().to_numpy()
-    rng = np.random.default_rng(42)
-
-    # Guardar solo los caminos que se dibujan, con valor inicial 100.
-    pesos = opciones[cartera]
-    muestra = min(caminos, 100)
-    trayectorias = np.full((dias + 1, muestra), 100.0)
-    acumulado = np.zeros((caminos, len(tickers)))
-    for dia in range(1, dias + 1):
-        acumulado += rng.multivariate_normal(media, cov, size=caminos)
-        trayectorias[dia] = 100 * (np.exp(acumulado[:muestra]) @ pesos)
-
-    datos_grafico = pd.DataFrame(trayectorias).rename_axis("Sesión").reset_index()
-    datos_grafico = datos_grafico.melt("Sesión", var_name="Camino", value_name="Valor")
-    grafico = alt.Chart(datos_grafico).mark_line(opacity=0.6, strokeWidth=1.3).encode(
-        x=alt.X("Sesión:Q", axis=alt.Axis(tickMinStep=1)),
-        y=alt.Y("Valor:Q", title="Valor de la cartera (base 100)", scale=alt.Scale(zero=False)),
-        color=alt.Color("Camino:N", legend=None),
-    ).properties(height=350)
-    st.markdown(f"**Caminos simulados · {cartera}**")
-    st.altair_chart(grafico)
-    st.caption(f"Se muestran {muestra} de {caminos:,} caminos. El VaR se calcula con todos.".replace(",", "."))
-
-    retornos_cartera = np.expm1(acumulado) @ pesos
-    percentil_5 = np.percentile(retornos_cartera, 5)
-    st.metric(f"VaR al 95% · {dias} sesiones", f"{-percentil_5:.2%}")
-    st.caption(
-        f"{cartera} · El 5% de los retornos simulados queda por debajo de "
-        f"{percentil_5:.2%}. El VaR se expresa como pérdida."
+with st.form("var"):
+    cartera = st.radio("Cartera", opciones.keys(), horizontal=True)
+    izquierda, derecha = st.columns(2)
+    caminos = izquierda.number_input("Caminos aleatorios", 1, 1_000_000, 1_000_000)
+    dias = derecha.number_input(
+        "Shocks diarios por camino", 1, 252, 21,
+        help="Un shock por sesión. 21 sesiones equivalen aproximadamente a un mes.",
     )
+    calcular_var = st.form_submit_button("Calcular VaR")
 
+if not calcular_var:
+    st.stop()
 
-simular_var()
+if (precios <= 0).any().any():
+    st.warning("El VaR requiere precios de cierre positivos.")
+    st.stop()
+
+# 6. Usar los precios históricos para simular los retornos diarios.
+log_retornos = np.log(precios).diff().dropna()
+media = log_retornos.mean().to_numpy()
+cov = log_retornos.cov().to_numpy()
+rng = np.random.default_rng(42)
+
+# Guardar solo los caminos que se dibujan, con valor inicial 100.
+pesos = opciones[cartera]
+muestra = min(caminos, 100)
+trayectorias = np.full((dias + 1, muestra), 100.0)
+acumulado = np.zeros((caminos, len(tickers)))
+for dia in range(1, dias + 1):
+    acumulado += rng.multivariate_normal(media, cov, size=caminos)
+    trayectorias[dia] = 100 * (np.exp(acumulado[:muestra]) @ pesos)
+
+# 7. Dibujar los caminos cuando termine la simulación.
+datos_grafico = pd.DataFrame(trayectorias).rename_axis("Sesión").reset_index()
+datos_grafico = datos_grafico.melt("Sesión", var_name="Camino", value_name="Valor")
+grafico = alt.Chart(datos_grafico).mark_line(opacity=0.6, strokeWidth=1.3).encode(
+    x=alt.X("Sesión:Q", axis=alt.Axis(tickMinStep=1)),
+    y=alt.Y("Valor:Q", title="Valor de la cartera (base 100)", scale=alt.Scale(zero=False)),
+    color=alt.Color("Camino:N", legend=None),
+).properties(height=350)
+st.markdown(f"**Caminos simulados · {cartera}**")
+st.altair_chart(grafico)
+st.caption(f"Se muestran {muestra} de {caminos:,} caminos. El VaR se calcula con todos.".replace(",", "."))
+
+# 8. Calcular el VaR con los retornos finales de todos los caminos.
+retornos_cartera = (np.exp(acumulado) - 1) @ pesos
+percentil_5 = np.percentile(retornos_cartera, 5)
+st.metric(f"VaR al 95% · {dias} sesiones", f"{-percentil_5:.2%}")
+st.caption(
+    f"{cartera} · El 5% de los retornos simulados queda por debajo de "
+    f"{percentil_5:.2%}. El VaR se expresa como pérdida."
+)
