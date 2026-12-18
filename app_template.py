@@ -1,10 +1,12 @@
 from datetime import date, timedelta
+from tempfile import TemporaryFile
 
 import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
+from PIL import Image, ImageDraw, ImageOps
 
 st.title("Simulación de carteras")
 
@@ -167,7 +169,7 @@ if not ratios.empty:
 with st.form("var"):
     cartera = st.radio("Cartera", opciones.keys(), horizontal=True)
     izquierda, derecha = st.columns(2)
-    caminos = izquierda.number_input("Caminos aleatorios", 1, 1_000_000, 1_000_000)
+    caminos = izquierda.number_input("Caminos aleatorios", 1, 1_000_000, 1_000)
     dias = derecha.number_input(
         "Shocks diarios por camino", 1, 252, 21,
         help="Un shock por sesión. 21 sesiones equivalen aproximadamente a un mes.",
@@ -181,35 +183,92 @@ if (precios <= 0).any().any():
     st.warning("El VaR requiere precios de cierre positivos.")
     st.stop()
 
-# 6. Usar los precios históricos para simular los retornos diarios.
+# 6. Estimar los parámetros diarios del movimiento browniano geométrico.
 log_retornos = np.log(precios).diff().dropna()
 media = log_retornos.mean().to_numpy()
 cov = log_retornos.cov().to_numpy()
+sigma = np.sqrt(np.diag(cov))
+corr = log_retornos.corr().to_numpy()
+
+# La media de los log-retornos estima mu - sigma² / 2.
+mu = media + 0.5 * sigma**2
+
+# Descomposición de Cholesky de la matriz de correlaciones.
+if not np.isfinite(corr).all():
+    st.warning("Algún activo tiene volatilidad cero. Revisa los activos o amplía el período.")
+    st.stop()
+try:
+    chol = np.linalg.cholesky(corr)
+except np.linalg.LinAlgError:
+    st.warning("No se pudo aplicar Cholesky. Amplía el período o elimina activos perfectamente correlacionados.")
+    st.stop()
+
+# 7. Simular los caminos de la cartera con valor inicial 100.
 rng = np.random.default_rng(42)
-
-# Guardar solo los caminos que se dibujan, con valor inicial 100.
 pesos = opciones[cartera]
-muestra = min(caminos, 100)
-trayectorias = np.full((dias + 1, muestra), 100.0)
 acumulado = np.zeros((caminos, len(tickers)))
+
+# Un archivo temporal permite guardar todos los caminos sin llenar la memoria.
+archivo = TemporaryFile()
+trayectorias = np.memmap(archivo, dtype="float32", mode="w+", shape=(dias + 1, caminos))
+trayectorias[0] = 100
+
 for dia in range(1, dias + 1):
-    acumulado += rng.multivariate_normal(media, cov, size=caminos)
-    trayectorias[dia] = 100 * (np.exp(acumulado[:muestra]) @ pesos)
+    # Shocks normales independientes y luego correlacionados.
+    Z = rng.normal(size=(caminos, len(tickers)))
+    Z_corr = Z @ chol.T
 
-# 7. Dibujar los caminos cuando termine la simulación.
-datos_grafico = pd.DataFrame(trayectorias).rename_axis("Sesión").reset_index()
-datos_grafico = datos_grafico.melt("Sesión", var_name="Camino", value_name="Valor")
-grafico = alt.Chart(datos_grafico).mark_line(opacity=0.6, strokeWidth=1.3).encode(
-    x=alt.X("Sesión:Q", axis=alt.Axis(tickMinStep=1)),
-    y=alt.Y("Valor:Q", title="Valor de la cartera (base 100)", scale=alt.Scale(zero=False)),
-    color=alt.Color("Camino:N", legend=None),
-).properties(height=350)
+    # Movimiento browniano geométrico con pasos de un día.
+    log_retornos_sim = (mu - 0.5 * sigma**2) + sigma * Z_corr
+    acumulado += log_retornos_sim
+
+    # Valor de la cartera sin rebalanceo.
+    trayectorias[dia] = 100 * (np.exp(acumulado) @ pesos)
+
+# 8. Dibujar todos los caminos en una imagen estática.
 st.markdown(f"**Caminos simulados · {cartera}**")
-st.altair_chart(grafico)
-st.caption(f"Se muestran {muestra} de {caminos:,} caminos. El VaR se calcula con todos.".replace(",", "."))
+minimo = np.floor(trayectorias.min())
+maximo = max(np.ceil(trayectorias.max()), minimo + 1)
+ancho, alto = 1000, 460
+x = np.linspace(0, ancho - 1, dias + 1)
+densidad = np.zeros((alto, ancho), dtype="uint16")
 
-# 8. Calcular el VaR con los retornos finales de todos los caminos.
-retornos_cartera = (np.exp(acumulado) - 1) @ pesos
+# Superponer capas de líneas para resaltar las zonas más transitadas.
+for inicio in range(0, caminos, 500):
+    valores = trayectorias[:, inicio:inicio + 500].T
+    puntos = np.empty((len(valores), dias + 1, 2), dtype=int)
+    puntos[:, :, 0] = x
+    puntos[:, :, 1] = (maximo - valores) / (maximo - minimo) * (alto - 1)
+    capa = Image.new("L", (ancho, alto))
+    dibujo = ImageDraw.Draw(capa)
+    for camino in puntos:
+        dibujo.line(camino.ravel().tolist(), fill=1)
+    densidad += np.asarray(capa)
+
+del valores, trayectorias
+archivo.close()
+
+# El color se intensifica donde coinciden más capas.
+intensidad = densidad / densidad.max()
+color = Image.fromarray((255 * intensidad**0.3).astype("uint8"))
+lineas = ImageOps.colorize(color, white="#124394", black="white")
+imagen = Image.new("RGB", (1100, 562), "white")
+imagen.paste(lineas, (80, 32))
+ejes = ImageDraw.Draw(imagen)
+ejes.text((80, 4), "Valor de la cartera (base 100)", fill="#334155", font_size=18)
+for valor in np.linspace(minimo, maximo, 6):
+    y = 32 + (maximo - valor) / (maximo - minimo) * (alto - 1)
+    ejes.text((70, y), f"{valor:.1f}", anchor="rm", fill="#334155", font_size=17)
+for dia in np.linspace(0, dias, min(dias + 1, 8), dtype=int):
+    ejes.text((80 + x[dia], 505), str(dia), anchor="mt", fill="#334155", font_size=17)
+ejes.text((580, 531), "Sesiones", anchor="mt", fill="#334155", font_size=17)
+st.image(imagen, width="stretch")
+cantidad = f"{caminos:,}".replace(",", ".")
+st.caption(f"Caminos simulados y dibujados: {cantidad}. El azul se intensifica donde se superponen.")
+
+# 9. Calcular el VaR con los retornos finales de todos los caminos.
+retornos_activos = np.exp(acumulado) - 1
+retornos_cartera = retornos_activos @ pesos
 percentil_5 = np.percentile(retornos_cartera, 5)
 st.metric(f"VaR al 95% · {dias} sesiones", f"{-percentil_5:.2%}")
 st.caption(
